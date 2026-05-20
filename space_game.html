@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8">
+  <title>Space Shooter</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Courier New', monospace;
+    }
+    canvas { display: block; }
+    #hint {
+      color: #555;
+      font-size: 13px;
+      margin-top: 10px;
+      font-family: 'Courier New', monospace;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+  <div id="hint">Strzałki: ruch | Spacja: strzał | R: restart</div>
+  <script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    const W = 600, H = 700;
+    canvas.width = W;
+    canvas.height = H;
+
+    // --- Konfiguracja ---
+    const PLAYER_SPEED          = 5;
+    const PLAYER_SHOOT_CD       = 280;   // ms między strzałami
+    const BULLET_SPEED_PLAYER   = 9;
+    const BULLET_SPEED_ENEMY    = 3.5;
+    const ENEMY_SPEED_BASE      = 1.2;
+    const ENEMY_SPAWN_MS        = 1600;
+    const ENEMY_SHOOT_MIN       = 1400;
+    const ENEMY_SHOOT_MAX       = 3200;
+    const POINTS_PER_KILL       = 10;
+    const WIN_SCORE             = 1000;
+    const MAX_HITS              = 10;
+
+    // --- Tło: gwiazdy ---
+    const STARS = Array.from({ length: 130 }, () => ({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: Math.random() * 1.4 + 0.3,
+      a: Math.random() * 0.5 + 0.4
+    }));
+
+    // --- Stan gry ---
+    let player, enemies, pBullets, eBullets;
+    let score, hits, gameState, spawnTimer, shootTimer, keys, lastTime;
+
+    function initGame() {
+      player      = { x: W / 2 - 20, y: H - 80, w: 40, h: 52 };
+      enemies     = [];
+      pBullets    = [];
+      eBullets    = [];
+      score       = 0;
+      hits        = 0;
+      gameState   = 'playing';
+      spawnTimer  = 500;
+      shootTimer  = 0;
+      keys        = {};
+      lastTime    = null;
+    }
+
+    function spawnEnemy() {
+      const w = 32, h = 38;
+      const x = Math.random() * (W - w - 20) + 10;
+      const speedBonus = Math.min(score / 400, 2.5);
+      enemies.push({
+        x, y: -h, w, h,
+        speed: ENEMY_SPEED_BASE + speedBonus + Math.random() * 0.6,
+        dx: (Math.random() - 0.5) * 1.4,
+        shootTimer: ENEMY_SHOOT_MIN + Math.random() * (ENEMY_SHOOT_MAX - ENEMY_SHOOT_MIN)
+      });
+    }
+
+    function overlap(a, b) {
+      return a.x < b.x + b.w && a.x + a.w > b.x &&
+             a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+
+    function update(dt) {
+      // Ruch gracza
+      if (keys['ArrowLeft'])  player.x = Math.max(0, player.x - PLAYER_SPEED);
+      if (keys['ArrowRight']) player.x = Math.min(W - player.w, player.x + PLAYER_SPEED);
+
+      // Strzał gracza
+      shootTimer -= dt;
+      if (keys[' '] && shootTimer <= 0) {
+        pBullets.push({ x: player.x + player.w / 2 - 3, y: player.y, w: 6, h: 18 });
+        shootTimer = PLAYER_SHOOT_CD;
+      }
+
+      // Spawn wrogów
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) { spawnEnemy(); spawnTimer = ENEMY_SPAWN_MS; }
+
+      // Ruch wrogów + ich strzały
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i];
+        e.y += e.speed;
+        e.x += e.dx;
+        if (e.x < 0)        { e.x = 0;        e.dx =  Math.abs(e.dx); }
+        if (e.x + e.w > W)  { e.x = W - e.w;  e.dx = -Math.abs(e.dx); }
+
+        e.shootTimer -= dt;
+        if (e.shootTimer <= 0) {
+          const cx = e.x + e.w / 2, cy = e.y + e.h;
+          const px = player.x + player.w / 2, py = player.y + player.h / 2;
+          const dist = Math.hypot(px - cx, py - cy) || 1;
+          eBullets.push({
+            x: cx - 3, y: cy, w: 6, h: 14,
+            dx: (px - cx) / dist * BULLET_SPEED_ENEMY,
+            dy: (py - cy) / dist * BULLET_SPEED_ENEMY
+          });
+          e.shootTimer = ENEMY_SHOOT_MIN + Math.random() * (ENEMY_SHOOT_MAX - ENEMY_SHOOT_MIN);
+        }
+
+        if (e.y > H) enemies.splice(i, 1);
+      }
+
+      // Ruch pocisków gracza
+      for (let i = pBullets.length - 1; i >= 0; i--) {
+        pBullets[i].y -= BULLET_SPEED_PLAYER;
+        if (pBullets[i].y + pBullets[i].h < 0) pBullets.splice(i, 1);
+      }
+
+      // Ruch pocisków wrogów
+      for (let i = eBullets.length - 1; i >= 0; i--) {
+        const b = eBullets[i];
+        b.x += b.dx; b.y += b.dy;
+        if (b.y > H || b.y < -b.h || b.x < -b.w || b.x > W) eBullets.splice(i, 1);
+      }
+
+      // Kolizja: pocisk gracza ↔ wróg
+      outer:
+      for (let bi = pBullets.length - 1; bi >= 0; bi--) {
+        for (let ei = enemies.length - 1; ei >= 0; ei--) {
+          if (overlap(pBullets[bi], enemies[ei])) {
+            pBullets.splice(bi, 1);
+            enemies.splice(ei, 1);
+            score += POINTS_PER_KILL;
+            continue outer;
+          }
+        }
+      }
+
+      // Kolizja: pocisk wroga ↔ gracz
+      for (let i = eBullets.length - 1; i >= 0; i--) {
+        if (overlap(eBullets[i], player)) {
+          eBullets.splice(i, 1);
+          hits++;
+        }
+      }
+
+      if (score >= WIN_SCORE) gameState = 'won';
+      if (hits >= MAX_HITS)   gameState = 'lost';
+    }
+
+    // --- Rysowanie statku gracza ---
+    function drawPlayer(x, y, w, h) {
+      ctx.save();
+      // kadłub
+      ctx.fillStyle = '#00ccff';
+      ctx.shadowColor = '#00ccff';
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.moveTo(x + w / 2, y);
+      ctx.lineTo(x + w, y + h * 0.68);
+      ctx.lineTo(x + w * 0.72, y + h * 0.58);
+      ctx.lineTo(x + w * 0.72, y + h);
+      ctx.lineTo(x + w * 0.28, y + h);
+      ctx.lineTo(x + w * 0.28, y + h * 0.58);
+      ctx.lineTo(x, y + h * 0.68);
+      ctx.closePath();
+      ctx.fill();
+      // dysze silnika
+      ctx.shadowBlur = 16;
+      ctx.fillStyle = '#ff8800';
+      ctx.fillRect(x + w * 0.30, y + h - 4, w * 0.14, 10);
+      ctx.fillRect(x + w * 0.56, y + h - 4, w * 0.14, 10);
+      // kokpit
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(180,240,255,0.35)';
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, y + h * 0.34, 7, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // --- Rysowanie statku wroga ---
+    function drawEnemy(x, y, w, h) {
+      ctx.save();
+      const cx = x + w / 2;
+
+      ctx.shadowColor = '#ff2200';
+      ctx.shadowBlur = 12;
+
+      // Lewe skrzydło (odchylone ku tyłowi)
+      ctx.fillStyle = '#991111';
+      ctx.beginPath();
+      ctx.moveTo(cx - w * 0.18, y + h * 0.28);   // korzeń skrzydła – góra
+      ctx.lineTo(cx - w * 0.82, y + h * 0.12);   // czubek skrzydła – góra
+      ctx.lineTo(cx - w * 0.82, y + h * 0.50);   // czubek skrzydła – dół
+      ctx.lineTo(cx - w * 0.18, y + h * 0.52);   // korzeń skrzydła – dół
+      ctx.closePath();
+      ctx.fill();
+
+      // Prawe skrzydło
+      ctx.beginPath();
+      ctx.moveTo(cx + w * 0.18, y + h * 0.28);
+      ctx.lineTo(cx + w * 0.82, y + h * 0.12);
+      ctx.lineTo(cx + w * 0.82, y + h * 0.50);
+      ctx.lineTo(cx + w * 0.18, y + h * 0.52);
+      ctx.closePath();
+      ctx.fill();
+
+      // Środkowy kadłub
+      ctx.fillStyle = '#cc2020';
+      ctx.beginPath();
+      ctx.moveTo(cx, y + h);                     // nos (dół – kierunek lotu)
+      ctx.lineTo(cx - w * 0.16, y + h * 0.60);
+      ctx.lineTo(cx - w * 0.16, y + h * 0.04);
+      ctx.lineTo(cx, y);
+      ctx.lineTo(cx + w * 0.16, y + h * 0.04);
+      ctx.lineTo(cx + w * 0.16, y + h * 0.60);
+      ctx.closePath();
+      ctx.fill();
+
+      // Dysze silników (tył statku – góra)
+      ctx.shadowColor = '#ff7700';
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = '#ff6600';
+      ctx.fillRect(cx - w * 0.13, y - 5, w * 0.1, 7);
+      ctx.fillRect(cx + w * 0.03, y - 5, w * 0.1, 7);
+
+      // Kokpit
+      ctx.shadowColor = '#ff4444';
+      ctx.shadowBlur = 6;
+      ctx.fillStyle = 'rgba(255,110,110,0.55)';
+      ctx.beginPath();
+      ctx.ellipse(cx, y + h * 0.22, w * 0.1, h * 0.14, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Lufa lewego działa (na końcu lewego skrzydła, skierowana w dół)
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#aaaaaa';
+      const gw = 5, gh = h * 0.42;
+      ctx.fillRect(cx - w * 0.86, y + h * 0.36, gw, gh);
+      // Lufa prawego działa
+      ctx.fillRect(cx + w * 0.81, y + h * 0.36, gw, gh);
+
+      // Świecąca końcówka luf
+      ctx.fillStyle = '#ffaa00';
+      ctx.shadowColor = '#ffaa00';
+      ctx.shadowBlur = 5;
+      ctx.fillRect(cx - w * 0.86, y + h * 0.36 + gh - 4, gw, 4);
+      ctx.fillRect(cx + w * 0.81, y + h * 0.36 + gh - 4, gw, 4);
+
+      ctx.restore();
+    }
+
+    function draw() {
+      // Tło
+      ctx.fillStyle = '#04040f';
+      ctx.fillRect(0, 0, W, H);
+
+      // Gwiazdy
+      for (const s of STARS) {
+        ctx.fillStyle = `rgba(255,255,255,${s.a})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (gameState === 'playing') {
+        // Gracz
+        drawPlayer(player.x, player.y, player.w, player.h);
+
+        // Wrogowie
+        for (const e of enemies) drawEnemy(e.x, e.y, e.w, e.h);
+
+        // Pociski gracza
+        ctx.shadowColor = '#ffee00';
+        ctx.shadowBlur = 8;
+        ctx.fillStyle = '#ffee00';
+        for (const b of pBullets) ctx.fillRect(b.x, b.y, b.w, b.h);
+
+        // Pociski wrogów
+        ctx.shadowColor = '#ff5500';
+        ctx.shadowBlur = 8;
+        ctx.fillStyle = '#ff5500';
+        for (const b of eBullets) ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.shadowBlur = 0;
+
+        // HUD – wynik
+        ctx.fillStyle = '#00ddff';
+        ctx.font = 'bold 17px Courier New';
+        ctx.fillText(`Wynik: ${score} / ${WIN_SCORE}`, 14, 30);
+
+        // HUD – trafienia (pasek zdrowia)
+        const barW = 160, barH = 14;
+        const bx = W - barW - 14, by = 14;
+        ctx.fillStyle = '#222';
+        ctx.fillRect(bx, by, barW, barH);
+        const ratio = hits / MAX_HITS;
+        ctx.fillStyle = ratio < 0.5 ? '#44ff88' : ratio < 0.8 ? '#ffcc00' : '#ff3333';
+        ctx.fillRect(bx, by, barW * ratio, barH);
+        ctx.strokeStyle = '#555';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, by, barW, barH);
+        ctx.fillStyle = '#ccc';
+        ctx.font = '12px Courier New';
+        ctx.fillText(`Trafienia: ${hits}/${MAX_HITS}`, bx, by + barH + 14);
+      }
+
+      // Ekrany końcowe
+      if (gameState === 'won' || gameState === 'lost') {
+        ctx.fillStyle = 'rgba(0,0,0,0.7)';
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.textAlign = 'center';
+        if (gameState === 'won') {
+          ctx.fillStyle = '#00ff88';
+          ctx.font = 'bold 56px Courier New';
+          ctx.shadowColor = '#00ff88';
+          ctx.shadowBlur = 20;
+          ctx.fillText('WYGRAŁEŚ!', W / 2, H / 2 - 70);
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#aaffcc';
+          ctx.font = '22px Courier New';
+          ctx.fillText(`Zestrzelono ${score / 10} statków`, W / 2, H / 2 - 10);
+          ctx.font = '18px Courier New';
+          ctx.fillStyle = '#66cc99';
+          ctx.fillText(`Łącznie: ${score} punktów`, W / 2, H / 2 + 24);
+        } else {
+          ctx.fillStyle = '#ff3333';
+          ctx.font = 'bold 56px Courier New';
+          ctx.shadowColor = '#ff3333';
+          ctx.shadowBlur = 20;
+          ctx.fillText('GAME OVER', W / 2, H / 2 - 70);
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#ffaaaa';
+          ctx.font = '22px Courier New';
+          ctx.fillText(`Wynik: ${score} punktów`, W / 2, H / 2 - 10);
+          ctx.font = '18px Courier New';
+          ctx.fillStyle = '#cc6666';
+          ctx.fillText(`Zestrzelono ${Math.floor(score / 10)} statków`, W / 2, H / 2 + 24);
+        }
+        ctx.fillStyle = '#888';
+        ctx.font = '16px Courier New';
+        ctx.fillText('Naciśnij  R  aby zagrać ponownie', W / 2, H / 2 + 80);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    function gameLoop(ts) {
+      if (!lastTime) lastTime = ts;
+      const dt = Math.min(ts - lastTime, 50); // cap 50ms by safety
+      lastTime = ts;
+      if (gameState === 'playing') update(dt);
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    document.addEventListener('keydown', e => {
+      keys[e.key] = true;
+      if (e.key === ' ') e.preventDefault();
+      if ((e.key === 'r' || e.key === 'R') && gameState !== 'playing') initGame();
+    });
+    document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+    initGame();
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
